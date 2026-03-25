@@ -1,0 +1,176 @@
+---
+title: "Hospital Data Analytics & Reporting"
+subtitle: "DA5020 / Practicum II"
+author: "Brewer, Colin; Montion, Lauren; Bettencourt, Catarina"
+output: pdf_document
+date: "Spring 2026"
+---
+
+```{r libraries, include=FALSE}
+# Import libraries
+library(DBI)
+library(RSQLite)
+library(ggplot2)
+library(kableExtra)
+
+# NOTE: All work in this file was done collaboratively by Group 9
+```
+
+```{r connectDB, echo=FALSE}
+# Establish a connection to the database
+conn <- dbConnect(RSQLite::SQLite(), dbname = "hospital-beds.sqlitedb")
+```
+
+```{sql connection=conn, include=FALSE}
+-- Looking at FACILITY
+SELECT CATEGORY FROM BED_CATEGORIES
+```
+
+```{sql connection=conn, include=FALSE}
+-- Looking at BED_FACTS
+SELECT * FROM BED_FACTS
+```
+
+```{sql connection=conn, include=FALSE}
+-- Looking at BED_CATEGORIES
+SELECT * FROM BED_CATEGORIES
+```
+
+```{r NOTE, echo=FALSE}
+# Note: learned that you can assign output to variable and then call it in a paragraph from this site: https://irene.rbind.io/post/using-sql-in-rstudio/#sql-output-as-a-variable
+```
+
+```{sql connection=conn, output.var="institutions", echo=FALSE}
+-- Find how many medical institutions were looked at
+SELECT DISTINCT COUNT(NAME) AS num_institutions
+FROM FACILITY;
+```
+
+```{sql connection=conn, output.var="lbeds", echo=FALSE}
+-- Find how many licensed beds there are 
+SELECT SUM(TTL_LICENSED) AS licensed_beds
+FROM FACILITY;
+```
+
+```{sql connection=conn, output.var="spercent", echo=FALSE}
+-- How many of the licensed beds are staffed?
+SELECT ROUND(SUM(TTL_STAFFED) * 1.0 /SUM(TTL_LICENSED) * 100) AS percent_staffed
+FROM FACILITY;
+```
+
+```{sql connection=conn, output.var="staffed", echo=FALSE}
+-- How many institutions have over 100 staffed beds?
+SELECT COUNT(IMSID) AS over100_staffed
+FROM FACILITY
+WHERE TTL_STAFFED > 100;
+```
+
+## Analysis of Medical Facilities
+We have analyzed `r institutions$num_institutions` medical institutions having a total of `r lbeds$licensed_beds` licensed beds. However, not all beds are staffed. In fact, only `r spercent$percent_staffed`% of all licensed beds are staffed. There are `r staffed$over100_staffed` institutions that have more than 100 staffed beds. The table below summarizes key information:
+
+```{sql connection=conn, output.var="keyinfo", echo=FALSE}
+SELECT COUNT(NAME) AS num_institutions, SUM(TTL_LICENSED) AS licensed_beds, 
+SUM(TTL_STAFFED) AS staffed_beds, ROUND(AVG(TTL_STAFFED)) AS avg_staffed_beds
+FROM FACILITY;
+```
+
+```{r keyinfo, echo=FALSE}
+knitr::kable(keyinfo, 
+             col.names = c("Total Number of Institutions", 
+                           "Total Number of Licensed Beds", 
+                           "Total Number of Staffed Beds",
+                           "Average Number of Staffed Beds"),escape = FALSE) %>%
+  kable_styling(latex_options = c("hold_position", "bordered")) %>%
+  column_spec(1:4, width = "3cm") %>%
+  row_spec(0, bold = TRUE, color = "white", background = "#4E6478")
+```
+
+The chart below shows the distribution of beds:
+```{sql connection=conn, output.var="piechart", echo=FALSE}
+SELECT SUM(TTL_LICENSED) AS licensed_beds, 
+SUM(TTL_CENSUS) AS census_beds, SUM(TTL_STAFFED) AS staffed_beds
+FROM FACILITY;
+```
+
+```{r piechart, echo=FALSE}
+# Put data in data frame first
+bed_data <- data.frame(
+  category = c("Licensed Beds", "Census Beds", "Staffed Beds"),
+  values = c(piechart$licensed_beds, piechart$census_beds, piechart$staffed_beds)
+)
+
+# Make pie chart in ggplot by building bar chart first then converting
+ggplot(bed_data, aes(x = "", y = values, fill = category)) +
+  geom_bar(stat = "identity", width = 1, color = "white") +
+  coord_polar("y") +
+  labs(title = "Distribution of Beds", fill = "Bed Type") +
+  theme_void() +
+  scale_fill_manual(values = c("Licensed Beds" = "#8FAF8F", 
+                               "Census Beds" = "#E6E0F8", 
+                               "Staffed Beds" = "#F9C89B"))
+```
+
+The breakdown of beds across the different types of beds is shown below:
+```{sql connection=conn, output.var="categorybeds", echo=FALSE}
+-- Need number of types of beds by category
+SELECT CATEGORY, SUM(LICENSED), SUM(CENSUS), SUM(STAFFED)
+FROM BED_FACTS 
+LEFT JOIN BED_CATEGORIES 
+ON BED_FACTS.CATID = BED_CATEGORIES.CATID
+GROUP BY CATEGORY;
+```
+
+```{r categorybeds, echo=FALSE}
+knitr::kable(categorybeds, col.names = c("Category", "Licensed Beds", "Census Beds", "Staffed Beds")) %>%
+  kable_styling(latex_options=c("striped", "hold_position", "bordered")) %>%
+  row_spec(0, bold = TRUE, color = "white", background = "#4E6478")
+```
+
+The top 10 facilities with the most staffed beds are listed below, along with the number of beds:
+```{sql connection=conn, output.var="top10staff", echo=FALSE}
+-- Pull number of staffed beds and institution name, only grab highest 10
+SELECT NAME AS institution, TTL_STAFFED AS staffed_beds
+FROM FACILITY
+ORDER BY TTL_STAFFED DESC
+LIMIT 10;
+```
+
+```{r top10staff, echo=FALSE}
+knitr::kable(top10staff, col.names = c("Institution", "Staffed Beds")) %>%
+  kable_styling(latex_options=c("striped", "hold_position", "bordered")) %>%
+  row_spec(0, bold = TRUE, color = "white", background = "#4E6478")
+```
+
+
+The table below shows the names of the institutions with the most number of staffed beds per type of bed:
+```{sql connection=conn, output.var="facilitytable", echo=FALSE}
+-- Institution name, number of staffed beds per category but have to filter
+-- for highest number of staffed beds
+SELECT institution, bed_category, staffed_beds
+FROM (
+  SELECT F.NAME AS institution, 
+      BC.CATEGORY AS bed_category,
+      SUM(BF.STAFFED) AS staffed_beds,
+      -- RANK() assigned to each facility within a category
+      -- PARTITION BY allows the ranking to restart for each new bed category
+      -- Learned about this here: https://www.geeksforgeeks.org/sql/rank-function-in-sql-server/
+      RANK() OVER (PARTITION BY BC.CATEGORY ORDER BY SUM(BF.STAFFED) DESC) AS rnk
+    FROM BED_CATEGORIES AS BC
+    INNER JOIN BED_FACTS AS BF ON BC.CATID = BF.CATID
+    INNER JOIN FACILITY AS F ON BF.IMSID = F.IMSID
+    -- IS NOT NULL excludes rows where staffed beds is NA
+    WHERE BF.STAFFED IS NOT NULL
+    AND BC.CATEGORY IS NOT NULL
+    GROUP BY BC.CATEGORY, F.NAME
+  ) AS ranked
+  -- Only keep top facility per bed category
+  WHERE rnk = 1
+  ORDER BY bed_category
+```
+
+```{r facilitytable, echo=FALSE}
+knitr::kable(facilitytable, col.names = c("Institution", "Category", "Staffed Beds")) %>%
+  kable_styling(latex_options=c("striped", "hold_position", "bordered")) %>%
+  row_spec(0, bold = TRUE, color = "white", background = "#4E6478")
+```
+
